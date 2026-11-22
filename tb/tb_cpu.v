@@ -41,7 +41,7 @@ initial begin
     
     reset = 0;
     #10 reset = 1;  
-    repeat (200) @(posedge clk); //repeat @(posedge clk) delay 10 times
+    repeat (10000) @(posedge clk); //repeat @(posedge clk) delay 10 times
 
     $display("x10=%h",  dut.u4.regs[10]);
     $display("cycle=%0d retired_instruction=%0d CPI=%0.3f", cycle, retired_instr, cycle*1.0/retired_instr);

@@ -63,11 +63,18 @@ cpu: $(BUILD)
 	$(IVERILOG) $(IFLAGS) -o $(BUILD)/cpu.vvp $(RTL_SRCS)
 	@echo "cpu elaborated OK (all modules compile + connect)"
 	
-hex: $(BUILD)  #Turn assembly into EML (Executable and Linkable file), then binary then hex.
-	$(RVGCC) $(RVFLAGS) -o $(BUILD)/$(PROG).elf test/$(PROG).s
+# Build a C test: link shared start.s + test/<name>.c, output test/prog.hex (what the sim loads)
+#   make hexc PROG=fib
+hexc: $(BUILD)
+	$(RVGCC) $(RVFLAGS) -o $(BUILD)/$(PROG).elf test/start.s test/$(PROG).c
 	$(RVOBJCOPY) -O binary $(BUILD)/$(PROG).elf $(BUILD)/$(PROG).bin
-	python3 scripts/bin2hex.py $(BUILD)/$(PROG).bin > test/$(PROG).hex
-	@echo "wrote test/$(PROG).hex"
+	python3 scripts/bin2hex.py $(BUILD)/$(PROG).bin > test/prog.hex
+	@echo "built test/$(PROG).c -> test/prog.hex"
+
+# Build a C test and run it in one shot
+run: hexc
+	verilator $(VFLAGS) $(VSRC)
+	./obj_dir/Vtb_cpu
 
 clean:
 	rm -rf $(BUILD) *.vcd
