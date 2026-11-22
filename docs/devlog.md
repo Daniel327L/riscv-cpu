@@ -60,3 +60,23 @@ Fmax went 44 -> 51.72 MHz. Lessons: (1) trust the timing report over intuition �
 *Final: Fmax 51.72 MHz, data memory in BRAM, logic usage halved.* 
 
 ---
+
+## [2026-11-22] - My Fmax numbers were measurement noise
+
+**Symptom:** I went to settle whether resolving mispredicts in EX or in MEM was better by comparing their Fmax. The comparison turned out to be impossible — the numbers were all over the place. The EX version read 67.5 MHz. The MEM version read 50.5 MHz one run, then 79.7 MHz the next — on *identical* RTL. A ~30 MHz spread with nothing changed but a re-compile.
+
+**Hypothesis:** At first I assumed the EX/MEM gap was real and large (17+ MHz), and tried to explain it with a mechanism — MEM resolution adds a 32-bit `predicted != actual` comparator and a longer MEM->IF redirect path. But then the *same* MEM RTL swung 50 -> 80, which no mechanism can explain. That's not an RTL difference. That's the measurement.
+
+**Investigation:** If identical RTL gives different Fmax, the variance is in the fitter, not the design. I opened the SDC — the only constraint on the CPU clock was the stock Terasic one:
+
+    create_clock -period "50.0 MHz" [get_ports MAX10_CLK1_50]
+
+That was the whole problem. The fitter's target is 50 MHz; the moment a placement clears 50, timing is met and the fitter *stops optimizing the critical path*. Whatever Fmax gets reported above 50 is just however much slack happened to fall out of that seed's placement — noise. The design was never being pushed to its actual ceiling.
+
+**Root cause:** Under-constrained clock. A single Fmax reading above the constraint is close to meaningless — it measures leftover slack, not the critical path. And the uncomfortable corollary: the "Fmax dropped 64 -> 50" scare from the last entry, and a good chunk of the recovery chase, were partly chasing this same noise. The *area* numbers (LE, registers, BRAM inference) are deterministic and still trustworthy — logic really did halve. But the Fmax deltas I attributed to each fix were not reliable.
+
+**Fix + lesson:** Over-constrain the clock to force the fitter to the wall — tightened `MAX10_CLK1_50` to 100 MHz so the design *fails* timing and the tool reports the best it can actually reach. Under that constraint the EX version lands at a stable ~67.5 MHz, repeatable across runs. Lessons: (1) a single Fmax number under a loose constraint tells you almost nothing — the fitter only works as hard as the constraint makes it; (2) separate deterministic metrics (area, CPI) from seed-dependent ones (Fmax) — I'd been treating them as equally solid; (3) to compare two microarchitectures on Fmax you have to over-constrain *and* sweep seeds, not eyeball one run each; (4) I'm retracting the "a predictor doesn't pay for itself on this core" conclusion from the last entry — it rested on noisy Fmax. The predictor's CPI win (1.42 -> 1.30) is real and seed-independent; the Fmax claim was not. I also reverted the MEM-stage experiment: EX keeps the lower CPI (1.30 vs 1.34), and that call stands on CPI alone.
+
+<!-- TODO: add screenshots - same-RTL 50.5 vs 79.7 MHz runs, and the stable ~67.5 MHz over-constrained run -->
+
+---

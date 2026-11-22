@@ -4,32 +4,30 @@ A **RISC-V RV32I** processor built from scratch in SystemVerilog — first as a 
 
 ## Results
 
-| Metric | Single-cycle | 5-stage pipeline | + branch predictor |
+| Metric | Single-cycle | 5-stage pipeline | + predictor (final) |
 |---|---|---|---|
-| **Fmax** | 43.43 MHz | **63.89 MHz** | ~50 MHz |
-| **CPI** | 1.00 | 1.42 | **1.30** |
-| **Throughput** (Fmax ÷ CPI) | 43.4 MIPS | **45.0 MIPS** | ~40 MIPS |
-| **Logic elements** | 18,213 | 12,293 | **8,016** |
-| **Registers** | 9,216 | 8,696 | ~5,500 |
+| CPI | 1.00 | 1.42 | **1.30** |
+| Logic elements | 18,213 | 12,293 | **8,229** |
+| Registers | 9,216 | 8,696 | **5,640** |
 
-*CPI on a compiled `-O0` sum loop; FPGA numbers from Quartus (MAX 10 10M50DAF484C7G, slow model). Data memory inferred into M9K block RAM (8,192 bits). The predictor's Fmax sits at ~50 MHz across every variant tried — see Performance for why.*
+Final design: **~67.5 MHz** Fmax, **~52 MIPS** (Fmax / CPI), data memory in **M9K block RAM** (8,192 bits). MAX 10 10M50DAF484C7G, slow model; CPI on a compiled `-O0` sum loop. Fmax is measured under an over-constrained clock — see Performance for why that matters.
 
 ## Performance
 
-The branch predictor — a 64-entry BTB, a 128-entry 2-bit BHT, and a 16-entry **return-address stack** for function returns — cuts **CPI 1.42 → ~1.3** by eliminating the per-loop branch flush and predicting returns. But Fmax stays pinned near **50 MHz**, and tracking down *why* became the core finding of the project.
+The branch predictor — a 64-entry BTB, a 128-entry 2-bit BHT, and a 16-entry **return-address stack** for function returns — cuts **CPI 1.42 -> 1.30** by eliminating the per-loop branch flush and predicting returns. Separately, moving the data memory to a synchronous, byte-enabled array let Quartus infer **M9K block RAM**, pulling ~8,100 flip-flops out of the fabric and roughly **halving logic** (18k -> 8.2k LE). Both are deterministic, seed-independent wins.
 
-Branches resolve in **EX**, so the critical path is the **forwarded-operand → branch-resolve chain**: `forwarding mux → ALU/adder → direction + target`. That chain is unavoidable in EX because **two** things consume its output there — mispredict detection *and* predictor training (the BTB/BHT writes). Two experiments confirmed it: **direction-based mispredict detection** (keeping the 32-bit compare off the PC loop) and **moving mispredict resolution to the MEM stage** — and *neither lifted the ceiling*, because the resolve chain itself never leaves EX. (Moving the mispredict out just handed the critical path to the BTB-write consumer; the forwarded path stayed put.)
+**The Fmax story is the one worth telling.** Early single synthesis runs showed the predictor "dropping" Fmax from ~64 to ~50 MHz, and I spent real effort chasing critical paths to win it back. The recovery never stuck, because the numbers were noise. The design was constrained only to the board's 50 MHz clock, so the moment the fitter cleared 50 MHz it stopped optimizing, and everything reported above 50 was leftover slack that wandered with the placement seed. The tell: the **same RTL** synthesized at **50.5 MHz one run and 79.7 MHz the next** — a 30 MHz swing from nothing but the seed.
 
-So net throughput is a tradeoff (~45 → ~40 MIPS): **on a core that resolves branches in EX with operand forwarding, a predictor doesn't pay for itself on this workload.** The predictor machinery is all in place — the bottleneck is structural. The real lever is **early branch resolution** (resolve in ID, before an operand can be a fresh ALU result) or a deeper fetch pipeline.
+The fix is to **over-constrain** the clock (100 MHz) so the fitter is forced to the critical-path limit on every run. Under that constraint the final design lands at a stable **~67.5 MHz**. I haven't re-synthesized the earlier versions the same way, so I'm not claiming a clean Fmax ranking between them — the honest takeaway is narrower and more useful: **a single under-constrained Fmax number is close to meaningless; the real figure needs the fitter pushed against a wall, ideally across several seeds.**
 
-Separately, moving the data memory to a synchronous, byte-enabled array let Quartus infer **M9K block RAM**, pulling ~8,100 flip-flops out of the fabric and **halving logic usage** (18k → 8k LEs).
+The real remaining lever for throughput is **early branch resolution** — resolving the branch in ID instead of EX to cut the mispredict penalty from 2 cycles to 1.
 
 ## What's Implemented
 
 - **Full RV32I** (~40 instructions): R/I arithmetic, loads/stores with **sub-word byte-enable access**, branches (signed/unsigned), `jal`/`jalr`, `lui`/`auipc`.
 - **5-stage pipeline** (IF/ID/EX/MEM/WB) with **3-path forwarding**, a **load-use stall**, and **branch/jump flush** (resolved in EX).
 - **Branch predictor** — 64-entry BTB + 128-entry 2-bit BHT + 16-entry **return-address stack**, with instruction classification (branch / jump / call / ret) decoded from the RISC-V link-register hints (`x1`/`x5`). Direction-based mispredict detection keeps the 32-bit compare off the PC loop.
-- **Negedge-write register file** — removes the combinational write-first bypass that was the critical path.
+- **Negedge-write register file** — removes the combinational write-first bypass that was a critical path.
 - **Synchronous data memory** inferred as **M9K block RAM**.
 - **Runs compiled C** via the RISC-V GNU toolchain. `sum(1..10)` returns `a0 = 0x37 = 55`.
 - **FPGA-proven** on a Terasic DE10-Lite (Intel MAX 10).
@@ -37,22 +35,34 @@ Separately, moving the data memory to a synchronous, byte-enabled array let Quar
 ## Architecture
 
 ```
-IF ─[IF/ID]─ ID ─[ID/EX]─ EX ─[EX/MEM]─ MEM ─[MEM/WB]─ WB
+IF -[IF/ID]- ID -[ID/EX]- EX -[EX/MEM]- MEM -[MEM/WB]- WB
 instr_mem    control      ALU           data_mem       reg_file
 BTB/BHT/RAS  reg_file rd  alu_ctrl      (BRAM,         write
              imm_gen      forward +      byte-enable)  (negedge)
              b_type       branch resolve + train
 ```
 
-Harvard memories (separate instruction/data). Control signals are bundled in a packed `control_s` struct and carried through typed pipeline-register structs (`if_id_s` … `mem_wb_s`). The predictor (BTB/BHT/RAS) runs in IF; each instruction is classified into a `b_type` (branch/jump/call/ret) in ID and carries its prediction down the pipe; branch resolution, mispredict detection, and predictor training all happen in EX.
+Harvard memories (separate instruction/data). Control signals are bundled in a packed `control_s` struct and carried through typed pipeline-register structs (`if_id_s` ... `mem_wb_s`). The predictor (BTB/BHT/RAS) runs in IF; each instruction is classified into a `b_type` (branch/jump/call/ret) in ID and carries its prediction down the pipe; branch resolution, mispredict detection, and predictor training all happen in EX.
 
 ## Verification
 
-Every instruction is checked against expected register/memory state; test programs are generated by the RISC-V toolchain (`.s`/`.c` → ELF → hex — no hand-encoding). Compiled C runs end-to-end (function calls, returns, loops), and CPI is measured in simulation via a retired-instruction counter (a `valid` bit separates real instructions from bubbles). Simulated in **Verilator** (migrated from Icarus for better SystemVerilog support); waveforms in **GTKWave**.
+Every instruction is checked against expected register/memory state; programs are generated by the RISC-V toolchain (`.s`/`.c` -> ELF -> hex, no hand-encoding), and CPI is measured in simulation via a retired-instruction counter (a `valid` bit separates real instructions from bubbles).
+
+A suite of bare-metal C tests exercises the tricky paths, each returning a known value checked against `a0`:
+
+| Test | Stresses | Expected `a0` |
+|---|---|---|
+| `fib` | recursive call/return depth (RAS) | `0x59` |
+| `deep` | recursion **past** the 16-entry RAS -- returns stay correct when the stack can't predict | `0x19` |
+| `nested` | straight call chain, `ra` save/restore | `0x1f` |
+| `branchy` | alternating branch direction -- worst case for the 2-bit BHT | `0x6c` |
+| `memtest` | sub-word byte-enable stores not clobbering neighbouring lanes | `0x66` |
+
+Simulated in **Verilator** (migrated from Icarus for better SystemVerilog support); waveforms in **GTKWave**.
 
 ## Debugging Highlights
 
-- **Fmax regression after the predictor** — root-caused through several critical-path layers using the Quartus timing report (register-file bypass → negedge write; M9K reg-file mapping; data-mem BRAM inference; mispredict comparator → direction-based detection), ultimately isolating the EX branch-resolve chain as the structural limiter. See [`docs/devlog.md`](docs/devlog.md).
+- **The Fmax "regression" that wasn't** — the predictor appeared to drop Fmax ~64 -> ~50 MHz. I chased it through several real area/logic improvements (negedge register-file write, M9K reg-file mapping, data-mem BRAM inference, a direction-based mispredict comparator) before realising the Fmax *numbers themselves* were seed noise under a loose 50 MHz constraint, and fixed the measurement by over-constraining the clock. See [`docs/devlog.md`](docs/devlog.md).
 - **Not-taken branch redirected to 0** — the "is this a redirect?" predicate used `b_type != none`, which is true for a *not-taken* branch; on the loop exit it sent the PC to `redirect_target` (= 0) instead of falling through. Fixed by predicating on *taken* transfers (`branch_taken || jump || call || ret`).
 - **`addi` decoded as `sub`** — the `funct7` bit (`instr[30]`) was used to pick add/sub for *all* ALU ops, but for I-type `addi` that bit belongs to the immediate; gated to R-type and I-type shifts.
 
@@ -60,10 +70,11 @@ Every instruction is checked against expected register/memory state; test progra
 
 - [x] SystemVerilog migration
 - [x] 5-stage pipeline — forwarding, load-use stall, branch flush
-- [x] Branch prediction — BTB + 2-bit BHT (CPI 1.42 → 1.30)
+- [x] Branch prediction — BTB + 2-bit BHT (CPI 1.42 -> 1.30)
 - [x] Return-address stack — predicts function returns from the call/return stack
-- [x] Synchronous memory → M9K BRAM inference
-- [ ] **Early branch resolution** (ID) — the remaining lever to recover the predictor's lost Fmax
+- [x] Synchronous memory -> M9K BRAM inference
+- [ ] **Early branch resolution** (ID) — cut the mispredict penalty from 2 cycles to 1
+- [ ] Over-constrained, multi-seed Fmax comparison across versions
 - [ ] Instruction / data caches — benchmarked hit rate and CPI impact
 - [ ] Official `riscv-tests` compliance suite
 - [ ] UART for terminal output from the running core
@@ -72,11 +83,12 @@ Every instruction is checked against expected register/memory state; test progra
 
 ```bash
 make verilate          # build + run the full-CPU testbench in Verilator
+make run PROG=<name>   # compile test/<name>.c (+ start.s) and run it
+make hexc PROG=<name>  # just build test/<name>.c -> test/prog.hex
 make test_<module>     # single module (e.g. make test_alu)
-make hex PROG=<name>   # assemble test/<name>.s → hex
 ```
 
 **Requires:** Verilator, GTKWave, the RISC-V GNU toolchain, Python 3 (Quartus Prime for the FPGA flow).
-Layout: `rtl/` · `tb/` · `test/` · `scripts/` · `docs/` · `FPGA_MAX10/`
+Layout: `rtl/` - `tb/` - `test/` - `scripts/` - `docs/` - `FPGA_MAX10/`
 
-**Tools:** SystemVerilog · Verilator · GTKWave · RISC-V GNU Toolchain · Intel Quartus Prime · Terasic DE10-Lite (MAX 10)
+**Tools:** SystemVerilog - Verilator - GTKWave - RISC-V GNU Toolchain - Intel Quartus Prime - Terasic DE10-Lite (MAX 10)

@@ -337,3 +337,17 @@
 ## Doing
 - Investigate more into this by using the Timing analyzer in Quartus Prime to check where most of the slack occurs. 
 - Possibly move the training part of the branch predictor into MEM stage.
+> Day 26 - 2026-11-22
+
+## Done
+- Wrote a proper verification suite: five bare-metal C tests, each returning a known value checked against `a0` — `fib` (recursive call/return depth, exercises the RAS), `deep` (recursion *past* the 16-entry RAS, confirms returns stay correct when the stack can no longer predict), `nested` (straight call chain, `ra` save/restore), `branchy` (alternating branch direction — worst case for the 2-bit BHT), `memtest` (sub-word byte-enable stores not clobbering neighbouring lanes). All five pass. Added `make run PROG=<name>` / `make hexc` to compile+link a C test with `start.s` and run it.
+- Went to settle the EX-vs-MEM mispredict question with a clean Fmax comparison — and found my Fmax numbers were **noise**. The *same* RTL synthesized at 50.5 MHz one run and 79.7 MHz the next. A ~30 MHz swing from nothing but the fitter seed.
+- Root cause: the only clock constraint was the board's 50 MHz (`create_clock ... MAX10_CLK1_50`). Once the fitter clears 50 MHz it stops optimizing, so every Fmax *above* 50 is just leftover slack that wanders with the placement seed — never the design's real ceiling.
+- Fixed the measurement: over-constrained the clock to 100 MHz so the fitter is forced to the critical-path limit every run. The EX version then lands at a stable **~67.5 MHz**. Real throughput ~52 MIPS (67.5 / 1.30).
+- Reverted the MEM-stage mispredict experiment back to EX. EX keeps CPI 1.30 (vs MEM's 1.34) — and CPI is seed-independent, so that decision stands on its own regardless of Fmax.
+- Honest correction: the "Fmax dropped 64 -> 50" panic from Day 23 and a chunk of the Day 24 recovery chase were partly chasing this same noise. The *area* wins (BRAM inference, negedge reg file — logic halved) are real and deterministic; the Fmax deltas I'd attributed to them were not trustworthy. Full writeup in `docs/devlog.md`.
+
+## Doing
+- (optional) over-constrained + multi-seed Fmax sweep to actually rank EX vs MEM, if I ever care to.
+- Early branch resolution (resolve in ID) to cut the mispredict penalty 2 -> 1.
+- Official `riscv-tests` compliance suite; instruction/data caches.
