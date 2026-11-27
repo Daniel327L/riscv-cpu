@@ -223,3 +223,131 @@
 
 ## Doing
 - Same as last time
+
+>> Day 18 - 2026-11-04
+
+## Done
+- Updated few moduels to SV, learned about enum, structs, import package, etc.
+
+## Doing
+- Continue to convert all modules into SV before pipelining.
+
+>> Day 19 - 2026-11-05
+
+## Done
+- Successfully migrated my single cycle RV32I from verilog to SV.
+- Compiled and ran the C program, got the same result in the end, refer to Day 14 testbench result.
+
+## Doing
+- Moving on to actually pipelining the RV32I.
+
+>> Day 20 - 2026-11-07
+
+## Done 
+- Finished IF, ID, EX, MEM stages and all pipeline reg in between.
+- Implemented forwarding units to prevent register read hazard.
+
+
+## Doing
+- Moving on to MEM to WB pipeline reg and then WB stage.
+- Need to implement No-op for loading instruction to prevent hazard.
+- Update reg unit's we, rd addr and data once finished with WB stage.
+- Implement branch prediction to reduce stalling from ID and IF pipeline reg flushing.
+- Synchronize mem_read so that I can use the BRAM in the DE-10 board when synthesizing.
+
+>> Day 21 - 2026-11-08
+
+## Done
+- Completed all stages and pipeline registers
+- Forwarding units now handles all 3 cases, ex_mem, mem_wb and wb to reg.
+- Completed Load use stall
+- Completed branch and jump flushing.
+- Verified against expected values, the same `prog_hex` as before (C programs return 55). 
+- Implemented simple valid bit and return instruction counter to calculate CPI for metrics comparison with single cycle version RV32I.
+- Updated README.
+
+![](Images/pipeline%20v1.0%20CPI.png)
+*CPI result shown from tb*
+
+## Doing
+- Implement branch prediction to reduce stalling from ID and IF pipeline reg flushing.
+- Synchronize mem_read so that I can use the BRAM in the DE-10 board when synthesizing.
+
+> Day 22 - 2026-11-09
+
+## Done
+- Learning about branch prediction logic and mechanism.
+
+## Doing
+- Continue branch prediction unit next time.
+
+> Day 23 - 2026-11-10
+
+## Done 
+- Complete branch prediction unit, verified against the C program.
+- Get new metrics, such as CPI and Fmax if any changes
+- Install Verilator for better compilation for SV.
+- Removed Icarus workaround in `cpu.sv`.
+- Synthesized new versions.
+- Discovered Fmax was significantly worse, dropping from 64 MHz to 50MHz since last time.
+- Used Timing analyzer in Quartus Prime to see path summar.
+
+![](Images/Branch%20prediction%20CPI.png)
+*CPI improving from 1.42 to 1.30 after implementing branch prediction*
+
+![](Images/Fmax%20drop.png)
+*Likely fabric congestion of branch prediction large LUT mux.
+
+## Doing
+- Need to improve Fmax, will see if moving those but LUT mux to BRAM wil help or not.
+
+> Day 24 - 2026-11-11
+
+## Done
+- Synchronized the data memory read so Quartus infers **M9K block RAM** for the array (byte-lane template — four byte-wide arrays, per-lane write enables, registered read). This moved ~8,100 flip-flops out of the fabric; logic usage roughly halved (18k -> 8k LEs).
+- Spent most of the day chasing why Fmax *wasn't* improving. Turned out it was never really congestion — it was a stack of critical paths, each fix just exposing the next one underneath. Used the Quartus Timing Analyzer at every step instead of guessing (guessed wrong a few times, the report was right every time).
+- Found the register file was being inferred into M9K with "write-first bypass" glue around it. The real fix was switching the reg file to **negedge write**, which removes the combinational WB->read bypass that was the top critical path.
+- Reduced the branch-predictor critical path with **direction-based mispredict detection**: precompute `(predicted != pc+imm)` and `(predicted != pc+4)` from registered values, then let the 1-bit `branch_taken` select between them — instead of a 32-bit compare of `actual_next_pc` vs `predicted` sitting on the PC loop. `jalr` just always-flushes (its target is late and it's rare).
+- Net result: **Fmax recovered 44 -> 51.72 MHz**, CPI steady at 1.30, data memory now in BRAM.
+- Honest finding: the predictor is still a net *throughput* tradeoff on this core (~45 -> ~40 MIPS) because branches resolve in EX, so the branch-resolution path is the clock limiter. Full investigation written up in `docs/devlog.md`.
+
+![](Images/Mem%20in%20M9K%202.png)
+*Data memory inferred into M9K — logic elements and registers roughly halved.*
+
+![](Images/branch%20predictor%20fix%203.png)
+*After the direction-based mispredict fix: Fmax back up to 51.72 MHz.*
+
+## Doing
+- Realize the predictor's benefit: move to **early branch resolution** (resolve in ID) or a deeper fetch pipeline, so adding the predictor doesn't cost Fmax.
+- **Return-address stack** for `jalr` (predict returns instead of always-flushing).
+- Official `riscv-tests` compliance suite; instruction/data caches.
+
+> Day 25 - 2026-11-17
+
+## Done
+- Implemented an Return Address Stack (RAS), useful for predicting function returns.
+- Confirmed working after implementing RAS, verified against register value and similiar CPI metric.
+- Moved mispredict logic to MEM stage to reduce critical path.
+- Result was slightly elevated CPI due to one more stage needing to flush when mispredict, but the Fmax got worse by 1 MHz.
+- Discovered that there is actually another critical path that needs to be resolve, which is branch resolving that needs forwarded rs1.
+
+![](Images/branch%20resolve%20crit.path.png)
+*Critical path analyzed in Quartus Prime Timing Analyzer*
+
+## Doing
+- Investigate more into this by using the Timing analyzer in Quartus Prime to check where most of the slack occurs. 
+- Possibly move the training part of the branch predictor into MEM stage.
+> Day 26 - 2026-11-22
+
+## Done
+- Wrote a proper verification suite: five bare-metal C tests, each returning a known value checked against `a0` — `fib` (recursive call/return depth, exercises the RAS), `deep` (recursion *past* the 16-entry RAS, confirms returns stay correct when the stack can no longer predict), `nested` (straight call chain, `ra` save/restore), `branchy` (alternating branch direction — worst case for the 2-bit BHT), `memtest` (sub-word byte-enable stores not clobbering neighbouring lanes). All five pass. Added `make run PROG=<name>` / `make hexc` to compile+link a C test with `start.s` and run it.
+- Went to settle the EX-vs-MEM mispredict question with a clean Fmax comparison — and found my Fmax numbers were **noise**. The *same* RTL synthesized at 50.5 MHz one run and 79.7 MHz the next. A ~30 MHz swing from nothing but the fitter seed.
+- Root cause: the only clock constraint was the board's 50 MHz (`create_clock ... MAX10_CLK1_50`). Once the fitter clears 50 MHz it stops optimizing, so every Fmax *above* 50 is just leftover slack that wanders with the placement seed — never the design's real ceiling.
+- Fixed the measurement: over-constrained the clock to 100 MHz so the fitter is forced to the critical-path limit every run. The EX version then lands at a stable **~67.5 MHz**. Real throughput ~52 MIPS (67.5 / 1.30).
+- Reverted the MEM-stage mispredict experiment back to EX. EX keeps CPI 1.30 (vs MEM's 1.34) — and CPI is seed-independent, so that decision stands on its own regardless of Fmax.
+- Honest correction: the "Fmax dropped 64 -> 50" panic from Day 23 and a chunk of the Day 24 recovery chase were partly chasing this same noise. The *area* wins (BRAM inference, negedge reg file — logic halved) are real and deterministic; the Fmax deltas I'd attributed to them were not trustworthy. Full writeup in `docs/devlog.md`.
+
+## Doing
+- (optional) over-constrained + multi-seed Fmax sweep to actually rank EX vs MEM, if I ever care to.
+- Early branch resolution (resolve in ID) to cut the mispredict penalty 2 -> 1.
+- Official `riscv-tests` compliance suite; instruction/data caches.
